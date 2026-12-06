@@ -112,6 +112,7 @@ class _DecoderStats:
         d = FrameDecoder(cfg)
         self.ascii = d.ascii
         self.sync = getattr(d, "sync", b"")
+        self.end = getattr(d, "end", b"")
         self.frame_len = getattr(d, "frame_len", 0)
         self.dropped_bytes = 0
         self.bad_lines = 0

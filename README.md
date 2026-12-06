@@ -7,7 +7,7 @@ limited to one screen: the data start at t = 0 and every sample is kept until **
 
 ## Features
 - **Sources**: COM port (pyserial), FTDI D2XX (UART, 245 FIFO, 245 synchronous FIFO), and a demo generator that needs no hardware (for debugging; listed only when SimpleLog is started with `--demo`)
-- **Frame format**: binary frames (optional sync bytes, little / big endian) or ASCII text lines (comma, semicolon, tab or space)
+- **Frame format**: binary frames (optional sync and end bytes, little / big endian) or ASCII text lines (values separated by comma, semicolon, tab or space; each line ends with a line feed or the **End bytes**, e.g. `3B` for `12.5;`)
 - **Sample rate**: up to 1 MS/s (1 µs steps); see *High sample rates*. The time axis is sample index ÷ rate, and the status bar shows the measured rate
 - **Time stamp on arrival**: instead of a fixed sample rate, every sample is added with the time at which it arrived (see *Time base*)
 - **Channels**: enable, name and unit (e.g. *Motor current*, *A*: shown on the screen, in the read-outs and in the CSV header), data type `int` / `uint` (any size from 1 to 64 bit) / `float` / `double`, gain and offset (`value = raw × gain + offset`)
@@ -246,11 +246,18 @@ With time stamps:
 For sizes that are whole bytes (8, 16, 32 …), both layouts are identical. For other sizes, the Frame format box shows where each channel sits.
 
 ```
-[sync bytes] [CH1 value] [CH2 value] … (enabled channels only, in channel order)
+[sync bytes] [CH1 value] [CH2 value] … [end bytes] (enabled channels only, in channel order)
 ```
 Example: sync `AA 55`, CH1 `int` 16 bit, CH2 `float`, little endian → `AA 55 lo hi f0 f1 f2 f3` (8 bytes).
-A frame is accepted when the next frame also starts with the sync bytes, or when the line goes quiet right after it. After lost bytes
-the decoder finds the frame grid again, and the skipped bytes are counted in the status bar.
+
+**Sync bytes** go in front of every frame and **end bytes** behind it (both optional, hex, e.g.
+end `3B` for a `;` or `0D 0A` for CR LF). Example: a device sending a `uint32` and a `;` →
+sync empty, end `3B`, CH1 `uint` 32 bit: `v0 v1 v2 v3 3B` (5 bytes).
+
+- With sync bytes only, a frame is accepted when the next frame also starts with them, or when the line goes quiet right after it.
+- With end bytes, a frame's own end bytes confirm it, so it is taken at once (once the first two frames have confirmed the frame grid). Without sync bytes, the end bytes show where the frames are: the frame before the first one received is dropped (the decoder cannot know where it began).
+- With **ASCII text lines**, the end bytes are what ends a line (empty: a line feed, a CR before it is ignored). Example: `12.5;-3;` with end `3B` gives 2 samples of 1 channel; `1,2;3,4;` with delimiter comma gives 2 samples of 2 channels. With more than one channel the line end must differ from the delimiter.
+- After lost bytes the decoder finds the frame grid again, and the skipped bytes are counted in the status bar. A marker of one byte can also occur inside the values; a frame is only taken where the marker sits in every frame, so a wrong grid is soon left, but two marker bytes (or sync and end) are safer.
 
 ## Trigger (request / reply devices)
 | Mode | Behaviour |

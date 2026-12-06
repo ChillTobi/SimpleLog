@@ -136,6 +136,7 @@ class SignalConfig:
     # frame format
     encoding: str = "binary"                # binary | ascii
     sync_hex: str = "AA 55"                 # binary: sync bytes in front of each frame ("" = none)
+    end_hex: str = ""                       # binary: end bytes behind each frame ("" = none)
     byte_order: str = "little"              # little | big
     delimiter: str = "comma"                # ascii: comma | semicolon | tab | space
     # binary: False (default) = values packed bit by bit without gaps, the frame ends on a whole
@@ -227,12 +228,15 @@ class SignalConfig:
     def sync_bytes(self):
         return parse_hex(self.sync_hex)
 
+    def end_bytes(self):
+        return parse_hex(self.end_hex)
+
     def frame_bytes(self):
-        """Bytes of one binary frame (sync + values), or an estimate for ASCII lines."""
+        """Bytes of one binary frame (sync + values + end), or an estimate for ASCII lines."""
         chans = [self.channels[i] for i in self.enabled_channels()]
         if self.encoding == "ascii":
             return sum(10 for _ in chans) + 1        # ~9 characters + delimiter per value
-        return len(self.sync_bytes()) + self.data_bytes()
+        return len(self.sync_bytes()) + self.data_bytes() + len(self.end_bytes())
 
     def data_bytes(self):
         """Bytes of the values of one binary frame (without sync bytes)."""
@@ -305,6 +309,10 @@ class SignalConfig:
                 parse_hex(self.sync_hex)
             except ValueError as ex:
                 problems.append(f"Sync bytes: {ex}")
+        try:
+            parse_hex(self.end_hex)
+        except ValueError as ex:
+            problems.append(f"End bytes: {ex}")
         if self.fast:
             if self.encoding == "ascii":
                 problems.append(f"ASCII lines work up to {FAST_RATE:,} S/s; use binary frames.")
@@ -416,12 +424,17 @@ class FrameDecoder:
         self._ends = []                 # stream positions behind the frames just decoded
         if not self.ascii:
             self.sync = cfg.sync_bytes()
+            self.end = cfg.end_bytes()
             self.packed = not cfg.byte_aligned
             self.big = cfg.byte_order == "big"
             self.data_len = cfg.data_bytes()
-            self.frame_len = len(self.sync) + self.data_len
+            self.frame_len = len(self.sync) + self.data_len + len(self.end)
+            self._locked = False        # the buffer starts at a frame (found by the markers)
+            self._confirmed = False     # … and a frame there was followed by a good one
         else:
             self.delim = DELIMITERS.get(cfg.delimiter, b",")
+            # what ends a line: the end bytes, else a line feed (a CR before it is stripped)
+            self.term = cfg.end_bytes() or b"\n"
 
     def feed(self, data, stamp=None):
         """Append received bytes; returns an (n, channels) float64 array (n may be 0).
@@ -462,7 +475,7 @@ class FrameDecoder:
         """Call when the line has gone quiet: a complete frame still waiting for the next sync
         is decoded now (a triggered device sends nothing more until the next trigger)."""
         if not self.ascii and self.sync and len(self.buf) == self.frame_len \
-                and self.buf.startswith(self.sync):
+                and self.buf.startswith(self.sync) and self.buf.endswith(self.end):
             rows = self._decode(bytes(self.buf), 1)
             self._ends = [np.array([self._total])]
             self.buf.clear()
@@ -473,14 +486,18 @@ class FrameDecoder:
         return np.empty((0, len(self.chans)))
 
     def received_frame_len(self):
-        """Most frequent distance between the sync bytes in the latest data, or None. It differs
-        from frame_len when the channel types / sizes do not match what the device sends."""
-        if self.ascii or not self.sync:
+        """Most frequent distance between the sync bytes (or the end bytes) in the latest data,
+        or None. It differs from frame_len when the channel types / sizes do not match what the
+        device sends."""
+        if self.ascii:
             return None
-        parts = bytes(self._tail).split(self.sync)[1:-1]      # complete sync-to-sync pieces
+        mark = self.sync or self.end
+        if not mark:
+            return None
+        parts = bytes(self._tail).split(mark)[1:-1]           # complete mark-to-mark pieces
         if len(parts) < 3:
             return None
-        lengths = [len(p) + len(self.sync) for p in parts]
+        lengths = [len(p) + len(mark) for p in parts]
         best = max(set(lengths), key=lengths.count)
         return best if lengths.count(best) >= 0.6 * len(lengths) else None
 
@@ -516,7 +533,7 @@ class FrameDecoder:
         L = self.frame_len
         buf = self.buf
         empty = np.empty((0, len(self.chans)))
-        if not self.sync:
+        if not self.sync and not self.end:          # no markers: cut the stream into frames
             n = len(buf) // L
             if not n:
                 return empty
@@ -525,33 +542,46 @@ class FrameDecoder:
                 self._ends.append(self._total - len(buf) + L * np.arange(1, n + 1))
             del buf[:n * L]
             return rows
-        S = len(self.sync)
+        S, E = len(self.sync), len(self.end)
         sync_arr = np.frombuffer(self.sync, dtype=np.uint8)
+        end_arr = np.frombuffer(self.end, dtype=np.uint8)
+        # the marker searched for to find the frame grid: the sync bytes (a frame starts with
+        # them), or without them the end bytes (a frame starts right behind them)
+        mark = self.sync or self.end
         parts = []
         while True:
-            i = buf.find(self.sync)
-            if i < 0:                                   # keep a possible partial sync
-                keep = S - 1
-                if len(buf) > keep:
-                    self.dropped_bytes += len(buf) - keep
-                    del buf[:len(buf) - keep]
-                break
-            if i:
-                self.dropped_bytes += i
-                del buf[:i]
+            if not self._locked:
+                i = buf.find(mark)
+                if i < 0:                               # keep a possible partial marker
+                    keep = len(mark) - 1
+                    if len(buf) > keep:
+                        self.dropped_bytes += len(buf) - keep
+                        del buf[:len(buf) - keep]
+                    break
+                start = i if S else i + E
+                if start:
+                    self.dropped_bytes += start
+                    del buf[:start]
+                self._locked = True
             complete = len(buf) // L
             n = min(complete, 16384)        # bounded, so resynchronising stays fast
             if not n:
                 break
             chunk = bytes(buf[:n * L])
-            heads = np.frombuffer(chunk, dtype=np.uint8).reshape(n, L)[:, :S]
-            ok = np.all(heads == sync_arr, axis=1)
+            frames = np.frombuffer(chunk, dtype=np.uint8).reshape(n, L)
+            ok = np.ones(n, dtype=bool)
+            if S:
+                ok &= np.all(frames[:, :S] == sync_arr, axis=1)
+            if E:
+                ok &= np.all(frames[:, L - E:] == end_arr, axis=1)
             bad = np.flatnonzero(~ok)
             k = int(bad[0]) if len(bad) else n
-            # a frame is only trusted when the next frame starts with the sync bytes as well:
-            # the last complete frame waits for its successor
-            good = k - 1
+            # a frame is trusted when the next frame checks out as well (the last complete frame
+            # waits for its successor). With end bytes, once the grid has been confirmed so, a
+            # frame's own end bytes are enough (a triggered frame need not wait for the next)
+            good = k if E and self._confirmed else k - 1
             if good > 0:
+                self._confirmed = True
                 parts.append(self._decode(chunk[:good * L], good))
                 if self._mark_end:
                     self._ends.append(self._total - len(buf) + L * np.arange(1, good + 1))
@@ -559,8 +589,9 @@ class FrameDecoder:
             if k < n:                                   # lost the frame grid: search again
                 del buf[:1]
                 self.dropped_bytes += 1
+                self._locked = self._confirmed = False
                 continue
-            if n < complete:
+            if n < complete or (E and 0 < good < k):    # just confirmed: the waiting frame too
                 continue
             break
         return np.concatenate(parts) if parts else empty
@@ -568,7 +599,9 @@ class FrameDecoder:
     # ASCII lines
     def _feed_ascii(self):
         buf = self.buf
-        end = buf.rfind(b"\n")
+        term = self.term
+        T = len(term)
+        end = buf.rfind(term)
         nch = len(self.chans)
         if end < 0:
             if len(buf) > 65536:                        # no line end at all: garbage
@@ -577,10 +610,10 @@ class FrameDecoder:
             return np.empty((0, nch))
         block = bytes(buf[:end])
         pos = self._total - len(buf)                # stream position of the block
-        del buf[:end + 1]
+        del buf[:end + T]
         rows, ends = [], []
-        for line in block.split(b"\n"):
-            pos += len(line) + 1
+        for line in block.split(term):
+            pos += len(line) + T
             line = line.strip()
             if not line:
                 continue
@@ -617,7 +650,8 @@ class FrameEncoder:
                 for k, ch in enumerate(d.chans):
                     vals.append(f"{r[k]:.7g}" if ch.dtype in ("float", "double") else str(int(r[k])))
                 out.append(sep.join(vals))
-            return ("\n".join(out) + "\n").encode() if out else b""
+            term = d.term.decode("latin-1")
+            return (term.join(out) + term).encode("latin-1") if out else b""
         n = len(rows)
         frames = np.zeros((n, d.frame_len), dtype=np.uint8)
         S = len(d.sync)
@@ -643,7 +677,10 @@ class FrameEncoder:
                 frames[:, S + off:S + off + nb] = b8[:, ::-1] if d.big else b8
                 off += nb
         if d.packed:
-            frames[:, S:] = np.packbits(bits, axis=1, bitorder="big" if d.big else "little")
+            frames[:, S:S + d.data_len] = np.packbits(bits, axis=1,
+                                                       bitorder="big" if d.big else "little")
+        if d.end:
+            frames[:, d.frame_len - len(d.end):] = np.frombuffer(d.end, dtype=np.uint8)
         return frames.tobytes()
 
 

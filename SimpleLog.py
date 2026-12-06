@@ -2280,6 +2280,15 @@ class ConfigPanel(QWidget):
         self.ed_sync.setToolTip("Hex bytes in front of every frame, e.g. 'AA 55' (empty = none; "
                                 "without sync bytes the frame grid cannot be recovered)")
         f.addRow("Sync bytes (hex)", self.ed_sync)
+        self.ed_end = QLineEdit()
+        self.ed_end.setToolTip("Binary frames: hex bytes behind every frame, e.g. '3B' for a ';' "
+                               "or '0D 0A' for CR LF (empty = none). They are checked like the "
+                               "sync bytes and confirm a frame without waiting for the next one; "
+                               "without sync bytes they mark where the frames are.\n"
+                               "ASCII lines: the bytes that end a line, e.g. '3B' for '12.5;' "
+                               "(empty = line feed; a CR before it is ignored). With more than one "
+                               "channel they must differ from the delimiter.")
+        f.addRow("End bytes (hex)", self.ed_end)
         self.cb_order = QComboBox()
         self.cb_order.addItem("Little endian (LSB first)", "little")
         self.cb_order.addItem("Big endian (MSB first)", "big")
@@ -2422,6 +2431,7 @@ class ConfigPanel(QWidget):
         self.sp_mem.valueChanged.connect(self._changed)
         self.math_editor.changed.connect(self._update_record_info)   # math takes memory too
         self.ed_sync.textChanged.connect(self._changed)
+        self.ed_end.textChanged.connect(self._changed)
         self.cb_trig.currentIndexChanged.connect(self._changed)
         self.ed_trig.textChanged.connect(self._changed)
         self.cb_counter.currentIndexChanged.connect(self._changed)
@@ -2447,7 +2457,7 @@ class ConfigPanel(QWidget):
         for cb in (self.cb_databits, self.cb_parity, self.cb_stop):
             set_widths(0, cb)
         set_widths(field_width(self.sp_latency, "255 ms"), self.sp_latency)
-        set_widths(field_width(self.ed_sync, "AA 55 AA 55"), self.ed_sync)
+        set_widths(field_width(self.ed_sync, "AA 55 AA 55"), self.ed_sync, self.ed_end)
         set_widths(field_width(self.ed_trig, "FF FF"), self.ed_trig)
         self.btn_trig.setFixedWidth(self.btn_trig.sizeHint().width())
         set_widths(field_width(self.sp_mem, f"{SCOPE_MB_MAX} MB"), self.sp_mem)
@@ -2551,13 +2561,15 @@ class ConfigPanel(QWidget):
         run = self._running
         for w in (self.g_if, self.g_rate):
             w.setEnabled(not run)
-        for w in (self.cb_encoding, self.cb_order, self.ed_sync, self.cb_delim, self.cb_layout):
+        for w in (self.cb_encoding, self.cb_order, self.ed_sync, self.ed_end, self.cb_delim,
+                  self.cb_layout):
             w.setEnabled(not run)
         if not run:
             self.ed_sync.setEnabled(not ascii_)
             self.cb_order.setEnabled(not ascii_)
             self.cb_layout.setEnabled(not ascii_)
             self.cb_delim.setEnabled(ascii_)
+        self.ed_end.setPlaceholderText("0A (line feed)" if ascii_ else "None")
         self.sp_mem.setEnabled(cfg.memory_mode == "scope")
         for w in (self.sp_rate, self.cb_rate_preset):
             w.setEnabled(not cfg.timed)
@@ -2638,19 +2650,30 @@ class ConfigPanel(QWidget):
 
     def _update_frame_info(self, cfg):
         n = len(cfg.enabled_channels())
+        bad_sync = ""
         try:
             sync = len(cfg.sync_bytes())
-            bad_sync = ""
         except ValueError as ex:
-            sync, bad_sync = 0, str(ex)
+            sync, bad_sync = 0, f"Sync bytes: {ex}"
+        try:
+            end = len(cfg.end_bytes())
+        except ValueError as ex:
+            end, bad_sync = 0, bad_sync or f"End bytes: {ex}"
         if cfg.encoding == "ascii":
             size = cfg.frame_bytes()
-            txt = f"≈ {size} characters per line ({n} values)"
+            term = cfg.end_hex.strip().upper() if end else "0A"
+            txt = f"≈ {size} characters per line ({n} values), line end {html.escape(term)}"
+            delim = DELIMITERS.get(cfg.delimiter)
+            if end and n > 1 and not bad_sync and delim is not None and \
+                    cfg.end_bytes() == delim:
+                txt += "<br><span style='color:#ff8060'>⚠ The line end is the delimiter: " \
+                       "every value would be a line of its own.</span>"
         else:
-            size = cfg.frame_bytes() if not bad_sync else sync
-            data = size - sync
+            data = cfg.data_bytes()
+            size = sync + data + end
             bits = sum(cfg.channels[i].bit_size() for i in cfg.enabled_channels())
-            txt = f"Frame: {sync} sync + {data} data = <b>{size} bytes</b> ({bits} value bits)"
+            txt = (f"Frame: {sync} sync + {data} data" + (f" + {end} end" if end else "") +
+                   f" = <b>{size} bytes</b> ({bits} value bits)")
             if any(cfg.channels[i].bit_size() % 8 for i in cfg.enabled_channels()):
                 # where each value sits, for sizes that are not whole bytes
                 txt += "".join(f"<br>&nbsp;&nbsp;<span style='color:{CHANNEL_COLORS[i]}'>"
@@ -2681,12 +2704,12 @@ class ConfigPanel(QWidget):
                 txt += f"<br><span style='color:#ff8060'>⚠ {baud:,} Bd is too slow for this " \
                        f"frame size and rate.</span>"
         if bad_sync:
-            txt += f"<br><span style='color:#ff8060'>⚠ Sync bytes: {html.escape(bad_sync)}</span>"
+            txt += f"<br><span style='color:#ff8060'>⚠ {html.escape(bad_sync)}</span>"
         if not n:
             txt += "<br><span style='color:#ff8060'>⚠ No channel enabled.</span>"
-        if cfg.encoding == "binary" and not bad_sync and not sync:
-            txt += "<br><span style='color:#ffc850'>Without sync bytes a lost byte shifts all " \
-                   "following frames.</span>"
+        if cfg.encoding == "binary" and not bad_sync and not sync and not end:
+            txt += "<br><span style='color:#ffc850'>Without sync or end bytes a lost byte " \
+                   "shifts all following frames.</span>"
         self.lbl_frame.setText(f"<span style='color:{color}'>{txt}</span>")
 
     def set_running(self, running):
@@ -2711,6 +2734,7 @@ class ConfigPanel(QWidget):
             self.sp_latency.setValue(cfg.ftdi_latency_ms)
             self.cb_encoding.setCurrentIndex(max(0, self.cb_encoding.findData(cfg.encoding)))
             self.ed_sync.setText(cfg.sync_hex)
+            self.ed_end.setText(cfg.end_hex)
             self.cb_trig.setCurrentIndex(max(0, self.cb_trig.findData(cfg.trigger_mode)))
             self.ed_trig.setText(cfg.trigger_hex)
             self.cb_order.setCurrentIndex(max(0, self.cb_order.findData(cfg.byte_order)))
@@ -2751,6 +2775,7 @@ class ConfigPanel(QWidget):
             ftdi_latency_ms=self.sp_latency.value(),
             encoding=self.cb_encoding.currentData(),
             sync_hex=self.ed_sync.text().strip(),
+            end_hex=self.ed_end.text().strip(),
             trigger_mode=self.cb_trig.currentData(),
             trigger_hex=self.ed_trig.text().strip(),
             byte_order=self.cb_order.currentData(),
@@ -6565,7 +6590,9 @@ class MainWindow(QMainWindow):
                 if lost and got and got != d.frame_len:
                     tip = (f"The device sends {got} bytes per frame, but the configuration "
                            f"expects {d.frame_len} ({len(d.sync)} sync + "
-                           f"{d.frame_len - len(d.sync)} data). Check the channel types / sizes.")
+                           f"{d.frame_len - len(d.sync) - len(getattr(d, 'end', b''))} data"
+                           + (f" + {len(d.end)} end" if getattr(d, 'end', b'') else "") +
+                           "). Check the channel types / sizes.")
                     text = f"\u26a0 Frame length: received {got}, configured {d.frame_len} bytes"
                     color = "#ff6060"
                     self.statusBar().showMessage(tip, 1000)
@@ -6749,6 +6776,7 @@ class MainWindow(QMainWindow):
             ch.enabled = i in st.channels
         cur.encoding, cur.sync_hex, cur.byte_order, cur.delimiter = \
             cfg.encoding, cfg.sync_hex, cfg.byte_order, cfg.delimiter
+        cur.end_hex = cfg.end_hex
         cur.byte_aligned = cfg.byte_aligned
         if cfg.math.enabled:
             self.panel.math_editor.set_math(cfg.math)
